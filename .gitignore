@@ -1,0 +1,21 @@
+# Lambda build artifacts
+**/*.zip
+
+# Node
+node_modules/
+npm-debug.log*
+package-lock.json
+
+# macOS
+.DS_Store
+
+# AWS SAM / CDK
+.aws-sam/
+cdk.out/
+
+# Claude Code local settings
+.claude/
+
+# Environment files — never commit secrets
+.env
+.env.*
