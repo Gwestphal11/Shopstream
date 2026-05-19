@@ -1,0 +1,225 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  ShopStream Data Stack - DynamoDB tables for orders, products, and users.
+  Tables are designed around access patterns first, schema second.
+  GSIs allow flexible querying without expensive full-table scans.
+
+Resources:
+
+  # --------------------------------------------------
+  # Orders Table
+  #
+  # Access patterns this schema supports:
+  #   1. Get a single order           → PK: orderId
+  #   2. Get all orders for a user    → GSI: userId-createdAt
+  #   3. Get all orders by status     → GSI: status-createdAt (ops dashboard)
+  #   4. Get orders in a date range   → GSI: status-createdAt with sort key condition
+  # --------------------------------------------------
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: shopstream-orders
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !ImportValue ShopStream-KMSKeyId
+      AttributeDefinitions:
+        - AttributeName: orderId
+          AttributeType: S
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: orderId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: userId-createdAt-index
+          KeySchema:
+            - AttributeName: userId
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: status-createdAt-index
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes:
+              - orderId
+              - userId
+              - totalAmount
+              - itemCount
+
+  # --------------------------------------------------
+  # Products Table
+  #
+  # Access patterns:
+  #   1. Get a single product         → PK: productId
+  #   2. Get all products in category → GSI: category-price
+  #   3. Get featured/active products → GSI: status-createdAt
+  # --------------------------------------------------
+  ProductsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: shopstream-products
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !ImportValue ShopStream-KMSKeyId
+      AttributeDefinitions:
+        - AttributeName: productId
+          AttributeType: S
+        - AttributeName: category
+          AttributeType: S
+        - AttributeName: price
+          AttributeType: N
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: productId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: category-price-index
+          KeySchema:
+            - AttributeName: category
+              KeyType: HASH
+            - AttributeName: price
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: status-createdAt-index
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # --------------------------------------------------
+  # Users Table
+  #
+  # Access patterns:
+  #   1. Get user profile              → PK: userId
+  #   2. Look up user by email         → GSI: email (unique)
+  #
+  # Note: userId mirrors the Cognito sub claim so Lambda
+  # can join user data to orders without a separate lookup.
+  # --------------------------------------------------
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: shopstream-users
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !ImportValue ShopStream-KMSKeyId
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: email
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: email-index
+          KeySchema:
+            - AttributeName: email
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  # --------------------------------------------------
+  # Lambda IAM Policy — scoped to only these 3 tables
+  # Attached to the shared role created in foundation.
+  # --------------------------------------------------
+  LambdaDynamoDBPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: ShopStreamLambdaDynamoDBPolicy
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: OrdersTableAccess
+            Effect: Allow
+            Action:
+              - dynamodb:PutItem
+              - dynamodb:GetItem
+              - dynamodb:UpdateItem
+              - dynamodb:Query
+            Resource:
+              - !GetAtt OrdersTable.Arn
+              - !Sub '${OrdersTable.Arn}/index/*'
+          - Sid: ProductsTableAccess
+            Effect: Allow
+            Action:
+              - dynamodb:GetItem
+              - dynamodb:Query
+              - dynamodb:Scan
+            Resource:
+              - !GetAtt ProductsTable.Arn
+              - !Sub '${ProductsTable.Arn}/index/*'
+          - Sid: UsersTableAccess
+            Effect: Allow
+            Action:
+              - dynamodb:PutItem
+              - dynamodb:GetItem
+              - dynamodb:UpdateItem
+              - dynamodb:Query
+            Resource:
+              - !GetAtt UsersTable.Arn
+              - !Sub '${UsersTable.Arn}/index/*'
+      Roles:
+        - ShopStreamLambdaRole
+
+Outputs:
+
+  OrdersTableName:
+    Value: !Ref OrdersTable
+    Export:
+      Name: ShopStream-OrdersTableName
+
+  OrdersTableArn:
+    Value: !GetAtt OrdersTable.Arn
+    Export:
+      Name: ShopStream-OrdersTableArn
+
+  ProductsTableName:
+    Value: !Ref ProductsTable
+    Export:
+      Name: ShopStream-ProductsTableName
+
+  ProductsTableArn:
+    Value: !GetAtt ProductsTable.Arn
+    Export:
+      Name: ShopStream-ProductsTableArn
+
+  UsersTableName:
+    Value: !Ref UsersTable
+    Export:
+      Name: ShopStream-UsersTableName
+
+  UsersTableArn:
+    Value: !GetAtt UsersTable.Arn
+    Export:
+      Name: ShopStream-UsersTableArn
