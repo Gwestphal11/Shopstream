@@ -1,0 +1,159 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  ShopStream Monitoring Stack - CloudWatch alarms, EventBridge rules,
+  and SNS alerting. Kept minimal to stay within free tier —
+  3 alarms, 7-day log retention, no dashboard.
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Email address for operational alerts
+
+Resources:
+
+  # --------------------------------------------------
+  # SNS Alert Topic
+  # --------------------------------------------------
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: shopstream-alerts
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  # --------------------------------------------------
+  # CloudWatch Alarms (3 = within free tier)
+  # --------------------------------------------------
+
+  # Lambda error rate across all ShopStream functions
+  LambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: ShopStream-LambdaErrors
+      AlarmDescription: Any ShopStream Lambda threw an unhandled error
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+
+  # API Gateway 5xx — indicates Lambda crashes or timeouts
+  ApiErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: ShopStream-Api5xxErrors
+      AlarmDescription: API Gateway returning 5xx — likely Lambda failure or timeout
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+
+  # Fulfillment DLQ — means orders are getting stuck after 3 retries
+  FulfillmentDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: ShopStream-FulfillmentDLQ
+      AlarmDescription: Orders landing in DLQ — fulfillment is failing after max retries
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: shopstream-fulfillment-dlq
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+
+  # --------------------------------------------------
+  # EventBridge: Daily stuck-order scan
+  # Catches orders that got into PENDING or PROCESSING
+  # and never progressed — e.g., Step Functions execution
+  # timed out or was throttled and never retried.
+  # Runs nightly at 3am UTC.
+  # --------------------------------------------------
+  StuckOrderScanRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: shopstream-stuck-order-scan
+      Description: Nightly scan for orders stuck in PENDING or PROCESSING
+      ScheduleExpression: cron(0 3 * * ? *)
+      State: ENABLED
+      Targets:
+        - Id: OrdersApiFunction
+          Arn: !ImportValue ShopStream-OrdersApiFunctionArn
+          Input: '{"source": "eventbridge", "action": "stuck-order-scan"}'
+
+  StuckOrderScanPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !ImportValue ShopStream-OrdersApiFunctionArn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt StuckOrderScanRule.Arn
+
+  # --------------------------------------------------
+  # EventBridge: Step Functions failed executions
+  # Fires whenever the order state machine reaches a Fail state.
+  # Gives visibility into order failures without polling.
+  # --------------------------------------------------
+  StateMachineFailureRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: shopstream-state-machine-failures
+      Description: Route Step Functions FAILED executions to SNS for alerting
+      EventPattern:
+        source:
+          - aws.states
+        detail-type:
+          - Step Functions Execution Status Change
+        detail:
+          status:
+            - FAILED
+          stateMachineArn:
+            - !ImportValue ShopStream-OrderStateMachineArn
+      State: ENABLED
+      Targets:
+        - Id: AlertTopicTarget
+          Arn: !Ref AlertTopic
+          InputTransformer:
+            InputPathsMap:
+              executionArn: '$.detail.executionArn'
+              cause: '$.detail.cause'
+            InputTemplate: >
+              "Order state machine FAILED. Execution: <executionArn>. Cause: <cause>"
+
+  StateMachineFailureSNSPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref AlertTopic
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlertTopic
+
+Outputs:
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+    Export:
+      Name: ShopStream-AlertTopicArn
