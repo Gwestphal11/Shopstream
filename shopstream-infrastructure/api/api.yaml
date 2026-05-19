@@ -1,0 +1,337 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  ShopStream API Stack - API Gateway routes, Lambda handlers for
+  products, orders, and users. Imports the REST API and Cognito
+  authorizer created in the auth stack.
+
+Resources:
+
+  # --------------------------------------------------
+  # CloudWatch Log Groups
+  # --------------------------------------------------
+  ProductsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/ShopStream-Products
+      RetentionInDays: 7
+
+  OrdersApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/ShopStream-OrdersApi
+      RetentionInDays: 7
+
+  UsersLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/ShopStream-Users
+      RetentionInDays: 7
+
+  # --------------------------------------------------
+  # Lambda: Products handler
+  # GET /products, GET /products/{productId}
+  # --------------------------------------------------
+  ProductsFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: ProductsLogGroup
+    Properties:
+      FunctionName: ShopStream-Products
+      Handler: products.handler
+      Role: !ImportValue ShopStream-LambdaExecutionRoleArn
+      Runtime: nodejs22.x
+      Timeout: 10
+      MemorySize: 128
+      Code:
+        S3Bucket: !ImportValue ShopStream-ArtifactsBucket
+        S3Key: functions/products.zip
+      Environment:
+        Variables:
+          PRODUCTS_TABLE: !ImportValue ShopStream-ProductsTableName
+
+  # --------------------------------------------------
+  # Lambda: Orders API handler
+  # POST /orders (kicks off Step Functions execution)
+  # GET /orders, GET /orders/{orderId}
+  # --------------------------------------------------
+  OrdersApiFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: OrdersApiLogGroup
+    Properties:
+      FunctionName: ShopStream-OrdersApi
+      Handler: orders-api.handler
+      Role: !ImportValue ShopStream-LambdaExecutionRoleArn
+      Runtime: nodejs22.x
+      Timeout: 15
+      MemorySize: 128
+      Code:
+        S3Bucket: !ImportValue ShopStream-ArtifactsBucket
+        S3Key: functions/orders-api.zip
+      Environment:
+        Variables:
+          ORDERS_TABLE: !ImportValue ShopStream-OrdersTableName
+          STATE_MACHINE_ARN: !ImportValue ShopStream-OrderStateMachineArn
+
+  # --------------------------------------------------
+  # Lambda: Users handler
+  # GET /users/me, PUT /users/me
+  # --------------------------------------------------
+  UsersFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: UsersLogGroup
+    Properties:
+      FunctionName: ShopStream-Users
+      Handler: users.handler
+      Role: !ImportValue ShopStream-LambdaExecutionRoleArn
+      Runtime: nodejs22.x
+      Timeout: 10
+      MemorySize: 128
+      Code:
+        S3Bucket: !ImportValue ShopStream-ArtifactsBucket
+        S3Key: functions/users.zip
+      Environment:
+        Variables:
+          USERS_TABLE: !ImportValue ShopStream-UsersTableName
+
+  # --------------------------------------------------
+  # Lambda permissions for API Gateway
+  # --------------------------------------------------
+  ProductsFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ProductsFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub
+        - 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiId}/*'
+        - ApiId: !ImportValue ShopStream-RestApiId
+
+  OrdersApiFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref OrdersApiFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub
+        - 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiId}/*'
+        - ApiId: !ImportValue ShopStream-RestApiId
+
+  UsersFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref UsersFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub
+        - 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiId}/*'
+        - ApiId: !ImportValue ShopStream-RestApiId
+
+  # --------------------------------------------------
+  # Step Functions invoke permission for OrdersApi Lambda
+  # --------------------------------------------------
+  OrdersApiStepFunctionsPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: ShopStreamOrdersApiStepFunctionsPolicy
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: states:StartExecution
+            Resource: !ImportValue ShopStream-OrderStateMachineArn
+      Roles:
+        - ShopStreamLambdaRole
+
+  # --------------------------------------------------
+  # API Gateway Resources and Methods
+  # /products
+  # /products/{productId}
+  # /orders
+  # /orders/{orderId}
+  # /users/me
+  # --------------------------------------------------
+
+  # /products
+  ProductsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !ImportValue ShopStream-RestApiId
+      ParentId: !ImportValue ShopStream-RestApiRootResourceId
+      PathPart: products
+
+  ProductsGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !ImportValue ShopStream-RestApiId
+      ResourceId: !Ref ProductsResource
+      HttpMethod: GET
+      AuthorizationType: NONE  # Product listing is public
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ProductsFunction.Arn}/invocations'
+
+  # /products/{productId}
+  ProductByIdResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !ImportValue ShopStream-RestApiId
+      ParentId: !Ref ProductsResource
+      PathPart: '{productId}'
+
+  ProductByIdGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !ImportValue ShopStream-RestApiId
+      ResourceId: !Ref ProductByIdResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ProductsFunction.Arn}/invocations'
+
+  # /orders
+  OrdersResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !ImportValue ShopStream-RestApiId
+      ParentId: !ImportValue ShopStream-RestApiRootResourceId
+      PathPart: orders
+
+  OrdersPostMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !ImportValue ShopStream-RestApiId
+      ResourceId: !Ref OrdersResource
+      HttpMethod: POST
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !ImportValue ShopStream-CognitoAuthorizerId
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${OrdersApiFunction.Arn}/invocations'
+
+  OrdersGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !ImportValue ShopStream-RestApiId
+      ResourceId: !Ref OrdersResource
+      HttpMethod: GET
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !ImportValue ShopStream-CognitoAuthorizerId
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${OrdersApiFunction.Arn}/invocations'
+
+  # /orders/{orderId}
+  OrderByIdResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !ImportValue ShopStream-RestApiId
+      ParentId: !Ref OrdersResource
+      PathPart: '{orderId}'
+
+  OrderByIdGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !ImportValue ShopStream-RestApiId
+      ResourceId: !Ref OrderByIdResource
+      HttpMethod: GET
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !ImportValue ShopStream-CognitoAuthorizerId
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${OrdersApiFunction.Arn}/invocations'
+
+  # /users
+  UsersResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !ImportValue ShopStream-RestApiId
+      ParentId: !ImportValue ShopStream-RestApiRootResourceId
+      PathPart: users
+
+  # /users/me
+  UsersMeResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !ImportValue ShopStream-RestApiId
+      ParentId: !Ref UsersResource
+      PathPart: me
+
+  UsersMeGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !ImportValue ShopStream-RestApiId
+      ResourceId: !Ref UsersMeResource
+      HttpMethod: GET
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !ImportValue ShopStream-CognitoAuthorizerId
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${UsersFunction.Arn}/invocations'
+
+  UsersMePutMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !ImportValue ShopStream-RestApiId
+      ResourceId: !Ref UsersMeResource
+      HttpMethod: PUT
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !ImportValue ShopStream-CognitoAuthorizerId
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${UsersFunction.Arn}/invocations'
+
+  # --------------------------------------------------
+  # API Deployment + Stage
+  # DependsOn all methods so the deployment happens
+  # after every route is registered.
+  # --------------------------------------------------
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - ProductsGetMethod
+      - ProductByIdGetMethod
+      - OrdersPostMethod
+      - OrdersGetMethod
+      - OrderByIdGetMethod
+      - UsersMeGetMethod
+      - UsersMePutMethod
+    Properties:
+      RestApiId: !ImportValue ShopStream-RestApiId
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !ImportValue ShopStream-RestApiId
+      DeploymentId: !Ref ApiDeployment
+      StageName: v1
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          ThrottlingRateLimit: 100
+          ThrottlingBurstLimit: 200
+
+Outputs:
+
+  ApiBaseUrl:
+    Value: !Sub
+      - 'https://${ApiId}.execute-api.${AWS::Region}.amazonaws.com/v1'
+      - ApiId: !ImportValue ShopStream-RestApiId
+    Export:
+      Name: ShopStream-ApiBaseUrl
+
+  ProductsFunctionArn:
+    Value: !GetAtt ProductsFunction.Arn
+    Export:
+      Name: ShopStream-ProductsFunctionArn
+
+  OrdersApiFunctionArn:
+    Value: !GetAtt OrdersApiFunction.Arn
+    Export:
+      Name: ShopStream-OrdersApiFunctionArn
