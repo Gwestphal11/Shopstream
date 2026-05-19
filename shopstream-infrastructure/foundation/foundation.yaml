@@ -1,0 +1,286 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  ShopStream Foundation Stack - S3, CloudFront, KMS, IAM.
+  DeploymentMode parameter controls demo (free-tier) vs. production resource sizing
+  across all downstream stacks that import from this one.
+
+Parameters:
+
+  DeploymentMode:
+    Type: String
+    Default: demo
+    AllowedValues:
+      - demo
+      - production
+    Description: >
+      demo    = free-tier serverless resources (Lambda, DynamoDB, API GW).
+      production = full stack (ECS Fargate, Aurora, ALB, ElastiCache).
+
+Conditions:
+  IsProduction: !Equals [!Ref DeploymentMode, production]
+  IsDemo:       !Equals [!Ref DeploymentMode, demo]
+
+Resources:
+
+  # --------------------------------------------------
+  # KMS Key — encrypts S3 objects and DynamoDB tables
+  # --------------------------------------------------
+  ShopStreamKMSKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: ShopStream master encryption key
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowRootFullControl
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowLambdaEncryptDecrypt
+            Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action:
+              - kms:GenerateDataKey
+              - kms:Decrypt
+            Resource: '*'
+
+  ShopStreamKMSAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: alias/shopstream
+      TargetKeyId: !Ref ShopStreamKMSKey
+
+  # --------------------------------------------------
+  # S3: Static frontend assets (product images, SPA)
+  # --------------------------------------------------
+  StaticAssetsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'shopstream-static-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !Ref ShopStreamKMSKey
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+
+  # --------------------------------------------------
+  # S3: Lambda deployment artifacts (CI/CD uploads here)
+  # --------------------------------------------------
+  ArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'shopstream-artifacts-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !Ref ShopStreamKMSKey
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldArtifacts
+            Status: Enabled
+            ExpirationInDays: 30
+
+  # --------------------------------------------------
+  # CloudFront Origin Access Control
+  # Allows CloudFront to read S3 without making bucket public
+  # --------------------------------------------------
+  CloudFrontOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: ShopStreamOAC
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # --------------------------------------------------
+  # CloudFront Distribution
+  # Sits in front of S3 — caches assets at edge PoPs,
+  # dramatically reduces S3 costs and improves load time
+  # --------------------------------------------------
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: ShopStream static asset CDN
+        DefaultRootObject: index.html
+        Origins:
+          - Id: S3StaticOrigin
+            DomainName: !GetAtt StaticAssetsBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt CloudFrontOAC.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: S3StaticOrigin
+          ViewerProtocolPolicy: redirect-to-https
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6  # CachingOptimized (AWS managed)
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods:  [GET, HEAD]
+          Compress: true
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+        PriceClass: PriceClass_100  # US, Canada, Europe only — cheapest option
+
+  # Allow CloudFront to read from the static assets bucket
+  StaticAssetsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StaticAssetsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontServicePrincipal
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${StaticAssetsBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}'
+
+  # --------------------------------------------------
+  # IAM: Shared Lambda execution role
+  # Downstream stacks add inline policies for their specific resources.
+  # One shared role keeps IAM manageable across environments.
+  # --------------------------------------------------
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: ShopStreamLambdaRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: KMSAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                Resource: !GetAtt ShopStreamKMSKey.Arn
+
+  # --------------------------------------------------
+  # IAM: Step Functions execution role
+  # --------------------------------------------------
+  StepFunctionsExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: ShopStreamStepFunctionsRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeLambda
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ShopStream*'
+        - PolicyName: PublishSNS
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub 'arn:aws:sns:${AWS::Region}:${AWS::AccountId}:shopstream*'
+        - PolicyName: SendSQS
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !Sub 'arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:shopstream*'
+        - PolicyName: CloudWatchLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogDelivery
+                  - logs:PutLogEvents
+                Resource: '*'
+
+Outputs:
+
+  DeploymentMode:
+    Value: !Ref DeploymentMode
+    Export:
+      Name: ShopStream-DeploymentMode
+
+  KMSKeyId:
+    Value: !Ref ShopStreamKMSKey
+    Export:
+      Name: ShopStream-KMSKeyId
+
+  KMSKeyArn:
+    Value: !GetAtt ShopStreamKMSKey.Arn
+    Export:
+      Name: ShopStream-KMSKeyArn
+
+  StaticAssetsBucketName:
+    Value: !Ref StaticAssetsBucket
+    Export:
+      Name: ShopStream-StaticAssetsBucket
+
+  ArtifactsBucketName:
+    Value: !Ref ArtifactsBucket
+    Export:
+      Name: ShopStream-ArtifactsBucket
+
+  CloudFrontDistributionId:
+    Value: !Ref CloudFrontDistribution
+    Export:
+      Name: ShopStream-CloudFrontDistributionId
+
+  CloudFrontDomainName:
+    Value: !GetAtt CloudFrontDistribution.DomainName
+    Export:
+      Name: ShopStream-CloudFrontDomainName
+
+  LambdaExecutionRoleArn:
+    Value: !GetAtt LambdaExecutionRole.Arn
+    Export:
+      Name: ShopStream-LambdaExecutionRoleArn
+
+  StepFunctionsExecutionRoleArn:
+    Value: !GetAtt StepFunctionsExecutionRole.Arn
+    Export:
+      Name: ShopStream-StepFunctionsExecutionRoleArn
