@@ -1,0 +1,200 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  ShopStream Pipeline Stack - CodePipeline + CodeBuild CI/CD.
+  Triggered by GitHub pushes to main. Builds Lambda artifacts,
+  uploads to S3, and updates Lambda function code automatically.
+
+Parameters:
+
+  GitHubOwner:
+    Type: String
+    Description: GitHub account or org name
+
+  GitHubRepo:
+    Type: String
+    Default: shopstream
+    Description: GitHub repository name
+
+  GitHubBranch:
+    Type: String
+    Default: main
+
+  GitHubConnectionArn:
+    Type: String
+    Description: >
+      ARN of an existing CodeStar connection to GitHub.
+      Create one in the CodePipeline console under Settings > Connections.
+
+Resources:
+
+  # --------------------------------------------------
+  # IAM Role for CodePipeline
+  # --------------------------------------------------
+  CodePipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: ShopStreamCodePipelineRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codepipeline.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PipelinePermissions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:GetBucketVersioning
+                Resource:
+                  - !Sub '${ArtifactsBucketArn}'
+                  - !Sub '${ArtifactsBucketArn}/*'
+              - Effect: Allow
+                Action: codebuild:*
+                Resource: !GetAtt BuildProject.Arn
+              - Effect: Allow
+                Action: codestar-connections:UseConnection
+                Resource: !Ref GitHubConnectionArn
+
+  # --------------------------------------------------
+  # IAM Role for CodeBuild
+  # --------------------------------------------------
+  CodeBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: ShopStreamCodeBuildRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: BuildPermissions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource:
+                  - !Sub '${ArtifactsBucketArn}/*'
+              - Effect: Allow
+                Action:
+                  - lambda:UpdateFunctionCode
+                Resource: !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ShopStream*'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                Resource: !ImportValue ShopStream-KMSKeyArn
+
+  # --------------------------------------------------
+  # CodeBuild Log Group
+  # --------------------------------------------------
+  BuildLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/codebuild/ShopStream-Build
+      RetentionInDays: 7
+
+  # --------------------------------------------------
+  # CodeBuild Project
+  # Runs buildspec.yaml from the repo root.
+  # Packages each Lambda function and uploads to S3.
+  # --------------------------------------------------
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    DependsOn: BuildLogGroup
+    Properties:
+      Name: ShopStream-Build
+      ServiceRole: !GetAtt CodeBuildRole.Arn
+      Artifacts:
+        Type: CODEPIPELINE
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/standard:7.0
+        EnvironmentVariables:
+          - Name: ARTIFACTS_BUCKET
+            Value: !ImportValue ShopStream-ArtifactsBucket
+          - Name: AWS_REGION
+            Value: !Ref AWS::Region
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: buildspec.yaml
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: /aws/codebuild/ShopStream-Build
+
+  # --------------------------------------------------
+  # CodePipeline
+  # Source (GitHub) -> Build (CodeBuild) -> Deploy (Lambda update)
+  # --------------------------------------------------
+  Pipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: ShopStream-Pipeline
+      RoleArn: !GetAtt CodePipelineRole.Arn
+      ArtifactStore:
+        Type: S3
+        Location: !ImportValue ShopStream-ArtifactsBucket
+        EncryptionKey:
+          Id: !ImportValue ShopStream-KMSKeyArn
+          Type: KMS
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: GitHubSource
+              ActionTypeId:
+                Category: Source
+                Owner: AWS
+                Provider: CodeStarSourceConnection
+                Version: '1'
+              Configuration:
+                ConnectionArn: !Ref GitHubConnectionArn
+                FullRepositoryId: !Sub '${GitHubOwner}/${GitHubRepo}'
+                BranchName: !Ref GitHubBranch
+                OutputArtifactFormat: CODE_ZIP
+              OutputArtifacts:
+                - Name: SourceArtifact
+
+        - Name: Build
+          Actions:
+            - Name: BuildAndPackage
+              ActionTypeId:
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: '1'
+              Configuration:
+                ProjectName: !Ref BuildProject
+              InputArtifacts:
+                - Name: SourceArtifact
+              OutputArtifacts:
+                - Name: BuildArtifact
+
+# Outputs reference the artifacts bucket ARN inline to avoid circular import
+# The bucket was created in the foundation stack
+Outputs:
+  ArtifactsBucketArn:
+    Value: !Sub 'arn:aws:s3:::shopstream-artifacts-${AWS::AccountId}'
+
+  PipelineName:
+    Value: !Ref Pipeline
+    Export:
+      Name: ShopStream-PipelineName

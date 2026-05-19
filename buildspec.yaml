@@ -1,0 +1,45 @@
+version: 0.2
+
+phases:
+  install:
+    runtime-versions:
+      nodejs: 22
+    commands:
+      - echo Installing dependencies...
+      - cd shopstream-infrastructure/lambda && npm install --omit=dev
+
+  build:
+    commands:
+      - echo Packaging Lambda functions...
+      - |
+        FUNCTIONS=(
+          "products"
+          "orders-api"
+          "validate-order"
+          "process-payment"
+          "fulfill-order"
+          "notify-customer"
+          "users"
+        )
+        for fn in "${FUNCTIONS[@]}"; do
+          echo "Packaging $fn..."
+          cd shopstream-infrastructure/lambda
+          zip -j "functions/${fn}.zip" "functions/${fn}.js" node_modules/**/* 2>/dev/null || \
+          zip -j "functions/${fn}.zip" "functions/${fn}.js"
+          aws s3 cp "functions/${fn}.zip" "s3://${ARTIFACTS_BUCKET}/functions/${fn}.zip"
+          aws lambda update-function-code \
+            --function-name "ShopStream-${fn^}" \
+            --s3-bucket "${ARTIFACTS_BUCKET}" \
+            --s3-key "functions/${fn}.zip" \
+            --region "${AWS_REGION}" || echo "Lambda ShopStream-${fn} not yet deployed, skipping update."
+          cd ../..
+        done
+
+  post_build:
+    commands:
+      - echo Build completed at $(date)
+
+artifacts:
+  files:
+    - '**/*'
+  discard-paths: no
