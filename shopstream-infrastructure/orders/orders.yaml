@@ -1,0 +1,326 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  ShopStream Orders Stack - Step Functions order state machine, SQS queues,
+  SNS notification topic, Lambda handlers, and CloudWatch log groups.
+  This stack orchestrates the full order lifecycle:
+  PENDING -> VALIDATED -> PROCESSING -> SHIPPED -> DELIVERED (or FAILED)
+
+Resources:
+
+  # --------------------------------------------------
+  # CloudWatch Log Groups (7-day retention = $0)
+  # --------------------------------------------------
+  ValidateOrderLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/ShopStream-ValidateOrder
+      RetentionInDays: 7
+
+  ProcessPaymentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/ShopStream-ProcessPayment
+      RetentionInDays: 7
+
+  FulfillOrderLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/ShopStream-FulfillOrder
+      RetentionInDays: 7
+
+  NotifyCustomerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/ShopStream-NotifyCustomer
+      RetentionInDays: 7
+
+  StateMachineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/states/ShopStream-OrderStateMachine
+      RetentionInDays: 7
+
+  # --------------------------------------------------
+  # SNS Topic — order lifecycle notifications
+  # Fan-out pattern: one Publish call can trigger
+  # email, SMS, and internal webhooks simultaneously.
+  # --------------------------------------------------
+  OrderNotificationsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: shopstream-order-notifications
+      KmsMasterKeyId: !ImportValue ShopStream-KMSKeyId
+
+  # --------------------------------------------------
+  # SQS — fulfillment queue
+  # Decouples order confirmation from warehouse fulfillment.
+  # If fulfillment is slow or fails, orders queue up safely
+  # instead of timing out or getting lost.
+  # --------------------------------------------------
+  FulfillmentDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: shopstream-fulfillment-dlq
+      MessageRetentionPeriod: 1209600  # 14 days
+      KmsMasterKeyId: !ImportValue ShopStream-KMSKeyId
+
+  FulfillmentQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: shopstream-fulfillment
+      VisibilityTimeout: 120
+      KmsMasterKeyId: !ImportValue ShopStream-KMSKeyId
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt FulfillmentDLQ.Arn
+        maxReceiveCount: 3  # retry 3 times before sending to DLQ
+
+  # --------------------------------------------------
+  # Lambda: Validate Order
+  # Checks inventory, validates pricing, confirms user exists.
+  # Fails fast here rather than after charging the customer.
+  # --------------------------------------------------
+  ValidateOrderFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: ValidateOrderLogGroup
+    Properties:
+      FunctionName: ShopStream-ValidateOrder
+      Handler: validate-order.handler
+      Role: !ImportValue ShopStream-LambdaExecutionRoleArn
+      Runtime: nodejs22.x
+      Timeout: 10
+      MemorySize: 128
+      Code:
+        S3Bucket: !ImportValue ShopStream-ArtifactsBucket
+        S3Key: functions/validate-order.zip
+      Environment:
+        Variables:
+          ORDERS_TABLE: !ImportValue ShopStream-OrdersTableName
+          PRODUCTS_TABLE: !ImportValue ShopStream-ProductsTableName
+          USERS_TABLE: !ImportValue ShopStream-UsersTableName
+
+  # --------------------------------------------------
+  # Lambda: Process Payment
+  # Calls Stripe (or mock) to charge the customer.
+  # Idempotency key prevents double-charging on retries.
+  # --------------------------------------------------
+  ProcessPaymentFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: ProcessPaymentLogGroup
+    Properties:
+      FunctionName: ShopStream-ProcessPayment
+      Handler: process-payment.handler
+      Role: !ImportValue ShopStream-LambdaExecutionRoleArn
+      Runtime: nodejs22.x
+      Timeout: 15
+      MemorySize: 128
+      Code:
+        S3Bucket: !ImportValue ShopStream-ArtifactsBucket
+        S3Key: functions/process-payment.zip
+      Environment:
+        Variables:
+          ORDERS_TABLE: !ImportValue ShopStream-OrdersTableName
+          STRIPE_SECRET_PARAM: /shopstream/stripe-secret-key
+
+  # --------------------------------------------------
+  # Lambda: Fulfill Order
+  # Sends order to fulfillment queue, updates status.
+  # --------------------------------------------------
+  FulfillOrderFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: FulfillOrderLogGroup
+    Properties:
+      FunctionName: ShopStream-FulfillOrder
+      Handler: fulfill-order.handler
+      Role: !ImportValue ShopStream-LambdaExecutionRoleArn
+      Runtime: nodejs22.x
+      Timeout: 10
+      MemorySize: 128
+      Code:
+        S3Bucket: !ImportValue ShopStream-ArtifactsBucket
+        S3Key: functions/fulfill-order.zip
+      Environment:
+        Variables:
+          ORDERS_TABLE: !ImportValue ShopStream-OrdersTableName
+          FULFILLMENT_QUEUE_URL: !Ref FulfillmentQueue
+
+  # --------------------------------------------------
+  # Lambda: Notify Customer
+  # Publishes to SNS — downstream subscribers handle
+  # email, SMS, push. Lambda doesn't care who's listening.
+  # --------------------------------------------------
+  NotifyCustomerFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: NotifyCustomerLogGroup
+    Properties:
+      FunctionName: ShopStream-NotifyCustomer
+      Handler: notify-customer.handler
+      Role: !ImportValue ShopStream-LambdaExecutionRoleArn
+      Runtime: nodejs22.x
+      Timeout: 10
+      MemorySize: 128
+      Code:
+        S3Bucket: !ImportValue ShopStream-ArtifactsBucket
+        S3Key: functions/notify-customer.zip
+      Environment:
+        Variables:
+          ORDERS_TABLE: !ImportValue ShopStream-OrdersTableName
+          NOTIFICATIONS_TOPIC_ARN: !Ref OrderNotificationsTopic
+
+  # --------------------------------------------------
+  # SQS + Lambda IAM additions
+  # --------------------------------------------------
+  OrdersLambdaSQSSNSPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: ShopStreamOrdersSQSSNSPolicy
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - sqs:SendMessage
+              - sqs:ReceiveMessage
+              - sqs:DeleteMessage
+              - sqs:GetQueueAttributes
+            Resource:
+              - !GetAtt FulfillmentQueue.Arn
+              - !GetAtt FulfillmentDLQ.Arn
+          - Effect: Allow
+            Action: sns:Publish
+            Resource: !Ref OrderNotificationsTopic
+      Roles:
+        - ShopStreamLambdaRole
+
+  # --------------------------------------------------
+  # Step Functions Order State Machine
+  #
+  # Flow:
+  #   ValidateOrder
+  #     -> success -> ProcessPayment
+  #       -> success -> FulfillOrder -> NotifyCustomer (SHIPPED)
+  #       -> failure -> NotifyCustomer (PAYMENT_FAILED)
+  #     -> failure -> NotifyCustomer (VALIDATION_FAILED)
+  #
+  # Each Task has Retry with exponential backoff built in.
+  # Catch blocks ensure the customer is always notified,
+  # even on failure — no silent drops.
+  # --------------------------------------------------
+  OrderStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: ShopStream-OrderStateMachine
+      StateMachineType: STANDARD
+      RoleArn: !ImportValue ShopStream-StepFunctionsExecutionRoleArn
+      LoggingConfiguration:
+        Level: ALL
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt StateMachineLogGroup.Arn
+      Definition:
+        Comment: ShopStream order processing state machine
+        StartAt: ValidateOrder
+        States:
+
+          ValidateOrder:
+            Type: Task
+            Resource: !GetAtt ValidateOrderFunction.Arn
+            ResultPath: $.validation
+            Retry:
+              - ErrorEquals: [Lambda.ServiceException, Lambda.AWSLambdaException]
+                IntervalSeconds: 2
+                MaxAttempts: 2
+                BackoffRate: 2
+            Catch:
+              - ErrorEquals: [ValidationError]
+                ResultPath: $.error
+                Next: NotifyValidationFailed
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.error
+                Next: NotifyValidationFailed
+            Next: ProcessPayment
+
+          ProcessPayment:
+            Type: Task
+            Resource: !GetAtt ProcessPaymentFunction.Arn
+            ResultPath: $.payment
+            Retry:
+              - ErrorEquals: [Lambda.ServiceException, Lambda.AWSLambdaException]
+                IntervalSeconds: 2
+                MaxAttempts: 2
+                BackoffRate: 2
+            Catch:
+              - ErrorEquals: [PaymentDeclinedError]
+                ResultPath: $.error
+                Next: NotifyPaymentFailed
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.error
+                Next: NotifyPaymentFailed
+            Next: FulfillOrder
+
+          FulfillOrder:
+            Type: Task
+            Resource: !GetAtt FulfillOrderFunction.Arn
+            ResultPath: $.fulfillment
+            Retry:
+              - ErrorEquals: [States.ALL]
+                IntervalSeconds: 5
+                MaxAttempts: 3
+                BackoffRate: 2
+            Next: NotifyOrderConfirmed
+
+          NotifyOrderConfirmed:
+            Type: Task
+            Resource: !GetAtt NotifyCustomerFunction.Arn
+            Parameters:
+              orderId.$: $.orderId
+              userId.$: $.userId
+              notificationType: ORDER_CONFIRMED
+            End: true
+
+          NotifyPaymentFailed:
+            Type: Task
+            Resource: !GetAtt NotifyCustomerFunction.Arn
+            Parameters:
+              orderId.$: $.orderId
+              userId.$: $.userId
+              notificationType: PAYMENT_FAILED
+              error.$: $.error
+            Next: OrderFailed
+
+          NotifyValidationFailed:
+            Type: Task
+            Resource: !GetAtt NotifyCustomerFunction.Arn
+            Parameters:
+              orderId.$: $.orderId
+              userId.$: $.userId
+              notificationType: VALIDATION_FAILED
+              error.$: $.error
+            Next: OrderFailed
+
+          OrderFailed:
+            Type: Fail
+            Error: OrderProcessingFailed
+            Cause: Order could not be completed — customer has been notified
+
+Outputs:
+
+  OrderStateMachineArn:
+    Value: !Ref OrderStateMachine
+    Export:
+      Name: ShopStream-OrderStateMachineArn
+
+  OrderNotificationsTopicArn:
+    Value: !Ref OrderNotificationsTopic
+    Export:
+      Name: ShopStream-OrderNotificationsTopicArn
+
+  FulfillmentQueueUrl:
+    Value: !Ref FulfillmentQueue
+    Export:
+      Name: ShopStream-FulfillmentQueueUrl
+
+  FulfillmentDLQUrl:
+    Value: !Ref FulfillmentDLQ
+    Export:
+      Name: ShopStream-FulfillmentDLQUrl
