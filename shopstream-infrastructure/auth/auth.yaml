@@ -1,0 +1,200 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  ShopStream Auth Stack - Cognito User Pool with customer and admin groups,
+  and an API Gateway REST API with Cognito authorizer.
+
+Resources:
+
+  # --------------------------------------------------
+  # Cognito User Pool
+  # --------------------------------------------------
+  ShopStreamUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: ShopStreamUserPool
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false  # Relaxed for e-commerce UX — strict symbols hurt conversion
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Mutable: false
+          Required: true
+        - Name: given_name
+          AttributeDataType: String
+          Mutable: true
+          Required: true
+        - Name: family_name
+          AttributeDataType: String
+          Mutable: true
+          Required: true
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false
+
+  # --------------------------------------------------
+  # User Groups
+  # Customers get read/write to their own orders.
+  # Admins get broader access — enforced in Lambda via group claim.
+  # --------------------------------------------------
+  CustomerGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: customers
+      UserPoolId: !Ref ShopStreamUserPool
+      Description: Standard ShopStream customers
+      Precedence: 10
+
+  AdminGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: admins
+      UserPoolId: !Ref ShopStreamUserPool
+      Description: ShopStream internal admins
+      Precedence: 1
+
+  # --------------------------------------------------
+  # App Client — customer-facing web/mobile app
+  # --------------------------------------------------
+  ShopStreamWebClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: ShopStreamWebClient
+      UserPoolId: !Ref ShopStreamUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: 1
+      IdTokenValidity: 1
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: hours
+        IdToken: hours
+        RefreshToken: days
+      ReadAttributes:
+        - email
+        - given_name
+        - family_name
+      WriteAttributes:
+        - given_name
+        - family_name
+
+  # --------------------------------------------------
+  # App Client — internal admin / CI/CD use
+  # Client credentials flow (machine-to-machine, no user)
+  # --------------------------------------------------
+  ShopStreamAdminClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: ShopStreamAdminClient
+      UserPoolId: !Ref ShopStreamUserPool
+      GenerateSecret: true
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: 1
+      IdTokenValidity: 1
+      RefreshTokenValidity: 1
+      TokenValidityUnits:
+        AccessToken: hours
+        IdToken: hours
+        RefreshToken: days
+
+  # --------------------------------------------------
+  # API Gateway REST API
+  # Lives here in auth so the Cognito authorizer can be
+  # wired directly — avoids circular cross-stack references.
+  # All route resources live in the API stack.
+  # --------------------------------------------------
+  ShopStreamRestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: ShopStreamAPI
+      Description: ShopStream e-commerce REST API
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+
+  # --------------------------------------------------
+  # Cognito Authorizer
+  # Validates JWT on every protected route.
+  # Token source is the Authorization header.
+  # --------------------------------------------------
+  CognitoAuthorizer:
+    Type: AWS::ApiGateway::Authorizer
+    Properties:
+      Name: ShopStreamCognitoAuthorizer
+      RestApiId: !Ref ShopStreamRestApi
+      Type: COGNITO_USER_POOLS
+      IdentitySource: method.request.header.Authorization
+      ProviderARNs:
+        - !GetAtt ShopStreamUserPool.Arn
+
+  # --------------------------------------------------
+  # Usage Plan — rate limits the public API
+  # Prevents abuse and runaway Lambda costs.
+  # An architect always asks: what happens if someone
+  # hammers the API? Usage plans are the answer.
+  # --------------------------------------------------
+  ShopStreamUsagePlan:
+    Type: AWS::ApiGateway::UsagePlan
+    Properties:
+      UsagePlanName: ShopStreamStandardPlan
+      Description: Standard rate limits for ShopStream API consumers
+      Throttle:
+        RateLimit: 100   # requests per second
+        BurstLimit: 200  # concurrent request spike allowed
+      Quota:
+        Limit: 100000
+        Period: MONTH
+
+Outputs:
+
+  UserPoolId:
+    Value: !Ref ShopStreamUserPool
+    Export:
+      Name: ShopStream-UserPoolId
+
+  UserPoolArn:
+    Value: !GetAtt ShopStreamUserPool.Arn
+    Export:
+      Name: ShopStream-UserPoolArn
+
+  WebClientId:
+    Value: !Ref ShopStreamWebClient
+    Export:
+      Name: ShopStream-WebClientId
+
+  RestApiId:
+    Value: !Ref ShopStreamRestApi
+    Export:
+      Name: ShopStream-RestApiId
+
+  RestApiRootResourceId:
+    Value: !GetAtt ShopStreamRestApi.RootResourceId
+    Export:
+      Name: ShopStream-RestApiRootResourceId
+
+  CognitoAuthorizerId:
+    Value: !Ref CognitoAuthorizer
+    Export:
+      Name: ShopStream-CognitoAuthorizerId
+
+  UsagePlanId:
+    Value: !Ref ShopStreamUsagePlan
+    Export:
+      Name: ShopStream-UsagePlanId
